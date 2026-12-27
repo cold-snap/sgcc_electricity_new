@@ -71,21 +71,15 @@
 > - `linux/arm64`：适用于 ARMv8 架构的 Linux 系统，例如树莓派3+，N1盒子等。
 > - `linux/armv7`，暂不提供 ARMv7 架构的 Linux 系统，例如树莓派2，玩客云等，主要原因是onnx-runtime没有armv7版本的库，用户可以参考 [https://github.com/nknytk/built-onnxruntime-for-raspberrypi-linux.git](https://github.com/nknytk/built-onnxruntime-for-raspberrypi-linux.git)自行安装库然后编译docker镜像。
 
-## 选择登录方式
+## 登录方式
 
 程序使用 Playwright 访问国网官网，从页面读取余额、电量和电费，通过 Home Assistant 的 [REST API](https://developers.home-assistant.io/docs/api/rest/) 更新传感器。
 
-| 方式 | 配置 | 需要准备 |
-| --- | --- | --- |
-| 账号密码（默认） | `LOGIN_MODE=password` | 国网账号、密码及支持图片输入的模型 API Key |
-| 网上国网 App 扫码 | `LOGIN_MODE=qr` | 已绑定电表的网上国网 App，无需密码和模型 API Key |
-| 短信验证码（本机调试） | `LOGIN_MODE=password`、`DEBUG_MODE=true` | 手机号、图形界面及模型 API Key |
-
-扫码模式只在用户发起请求后生成二维码。登录失效时需重新扫码，程序不会自动切换到密码登录。国网仍可能要求额外安全验证。
+默认使用国网账号密码登录，需要填写账号、密码及支持图片输入的模型 API Key。本机调试时可设置 `DEBUG_MODE=true` 切换到短信验证码登录。
 
 # 安装与部署
 
-## 0）获取大模型 API Key（扫码用户跳过此节）
+## 0）获取大模型 API Key
 
 本项目使用**硅基流动（SiliconFlow）** 的 **Qwen/Qwen3.5-35B-A3B** 多模态大模型自动解算国家电网验证码。支持任意 OpenAI 兼容 API。
 
@@ -141,43 +135,25 @@
 
 ### 准备配置
 
-已有部署请保留原来的 `.env`，不要用示例文件覆盖。试用前请在旧部署目录执行 `docker compose down`，保留数据目录并释放容器名。只执行 `docker stop` 仍会占用 `sgcc_electricity` 这个名字。
-
-**试用 PR #294**。在新的目录检出 PR 源码，先配置挂载，再启动服务。以下命令适用于使用 v1.8.1 Playwright 镜像的 Docker Compose 环境。
+首次部署时克隆仓库并复制示例配置。已有部署请保留原来的 `.env`，不要用示例文件覆盖。
 
 ```bash
-git clone https://github.com/ARC-MX/sgcc_electricity_new.git sgcc-pr294
-cd sgcc-pr294
-git fetch origin refs/pull/294/head
-git switch --detach FETCH_HEAD
-test -f scripts/sgcc_session.py
-cp example.env .env
-cat > docker-compose.override.yml <<'YAML'
-services:
-  sgcc_electricity_app:
-    volumes:
-      - ./scripts:/app:ro
-YAML
-```
-
-此配置保留原来的 `/data` 挂载，用当前源码覆盖镜像内的 `/app`。确认 `docker compose config --quiet` 通过后再继续。使用已包含扫码功能的正式镜像时，可跳过 PR 检出和挂载，首次安装只需克隆主仓库并复制配置。
-
-```bash
-# 仅限正式镜像，已执行上方试用步骤的用户请跳过
 git clone https://github.com/ARC-MX/sgcc_electricity_new.git
 cd sgcc_electricity_new
 cp example.env .env
 ```
 
-编辑 `.env`。以下为扫码模式的最小示例，HA 地址应能从容器内访问。
+编辑 `.env`，至少填写 Home Assistant 地址、长期访问令牌、国网账号密码和模型配置。HA 地址应能从容器内访问。
 
 ```dotenv
-LOGIN_MODE=qr
 HASS_URL=http://homeassistant.local:8123
 HASS_TOKEN=替换为自己的长期访问令牌
+PHONE_NUMBER="国网账号"
+PASSWORD="国网密码"
+LLM_API_KEY="模型 API Key"
 ```
 
-使用密码登录时，将 `LOGIN_MODE` 改为 `password`，并按 [example.env](example.env) 设置 `PHONE_NUMBER`、`PASSWORD`、`LLM_API_KEY` 和模型参数。其他可选配置也见该文件。
+其他可选配置见 [example.env](example.env)。
 
 | 参数 | 说明 |
 | --- | --- |
@@ -194,46 +170,11 @@ docker compose up -d
 docker compose logs --tail=30 sgcc_electricity_app
 ```
 
-启动时优先恢复当天缓存。没有可用缓存时，密码模式会尝试登录，扫码模式会尝试恢复已保存的会话。首次使用扫码模式时，提示「无法读取国网会话」是正常的，继续下一步即可。
-
-### 扫码登录与重新登录
-
-1. 在 Docker 主机上执行以下命令。若已修改容器名，请将 `sgcc_electricity` 替换为实际名称。
-
-   ```bash
-   docker exec sgcc_electricity python3 /app/sgcc_session.py
-   docker logs -f --tail 10 sgcc_electricity
-   ```
-
-2. 等待日志出现「请用网上国网 App 扫码并确认登录」。按 Ctrl+C 退出日志查看，再将二维码复制到仅自己可访问的目录。
-
-   ```bash
-   qr_dir=$(mktemp -d)
-   docker cp sgcc_electricity:/data/sgcc_session/login.png "$qr_dir/login.png"
-   echo "$qr_dir/login.png"
-   ```
-
-3. 打开输出路径中的图片，用网上国网 App 扫码并确认登录，随后删除本地副本。服务最多等待 180 秒，官网二维码可能提前过期。容器内的图片会在跳转或超时后删除。
-
-   ```bash
-   rm "$qr_dir/login.png"
-   rmdir "$qr_dir"
-   ```
-
-4. 扫码成功后立即抓取数据。后续任务复用同一个浏览器标签页，优先通过官网的站内导航切换余额和用电量页面；扫码模式还会将浏览器配置持久化到 `/data/sgcc_session/profile/`，容器重启后可自动复用登录态。如果二维码已过期，请等本次等待结束再重新执行第 1 步。
-
-如需确认定时抓取能否复用会话，可以在首次抓取结束后手动请求一次。该命令不会生成二维码，也不会改动定时计划。
-
-```bash
-docker exec sgcc_electricity python3 /app/sgcc_session.py --fetch
-docker logs --since 2m -f sgcc_electricity
-```
-
-如日志显示「国网要求安全验证」，程序会保留当前标签页并暂停抓取。已配置图形桌面的用户可在启动前设置 `QR_HEADLESS=false`，在该浏览器内手动完成官网验证，再执行一次 `--fetch`。默认的无界面模式无法直接操作网页，可按第 1 步重新扫码，扫码后仍可能需要额外验证。请勿连续发起抓取或反复重启容器。
+启动时优先恢复当天缓存。没有可用缓存时会尝试使用账号密码登录。
 
 日志里的「正在从缓存重新推送」仅表示重发本地数据，核对最新用电日期请查看「最近用电」记录。
 
-**保护登录凭据**：`/data/sgcc_session/`（含 `state.json` 和 `profile/`）保存了登录会话。不要公开二维码、会话目录、缓存、完整日志或 `.env`。更换账号前，请停止服务并移走原数据目录里的 `sgcc_session/` 和 `sgcc_cache.json`，避免重发旧账号数据。
+**保护登录凭据**：不要公开缓存、完整日志或 `.env`。更换账号前，请停止服务并移走原数据目录里的 `sgcc_cache.json`，避免重发旧账号数据。
 
 ### 确认 HA 收到数据
 
@@ -400,7 +341,7 @@ docker compose pull
 docker compose up -d
 ```
 
-如果试用时创建了仅用于挂载源码的 `docker-compose.override.yml`，切回包含新功能的正式镜像前先移走该文件。更新镜像会重建容器。扫码模式下请检查下一次抓取日志，确认会话仍然有效。
+如果之前创建了仅用于挂载源码的 `docker-compose.override.yml`，切回正式镜像前先移走该文件。更新镜像会重建容器，并检查下一次抓取日志，确认登录和数据更新正常。
 
 ## 4）ha内数据展示
 
@@ -522,7 +463,6 @@ cards:
 - [X] 添加Homeassistant Add-on安装方式，在此感谢[Ami8834671](https://github.com/Ami8834671), [DuanXDong](https://github.com/DuanXDong)等小伙伴的idea和贡献
 - [X] 添加大模型（LLM）验证码识别方案（硅基流动 Qwen）
 - [X] 添加 CloakBrowser 反检测浏览器支持
-- [X] 扫码模式保存国网会话（Docker 中为 `/data/sgcc_session/state.json`）
 - [X] 添加 DEBUG_MODE 短信登录 + 文字顺序验证码 LLM 识别
 - [X] 数据获取优先 Vue 状态注入，DOM 解析兜底
 - [X] 分时电量传感器优先账单数据

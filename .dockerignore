@@ -42,5 +42,4 @@ venv/
 env/
 
 .env.bak.*
-sgcc_session/
 sgcc_cache.json

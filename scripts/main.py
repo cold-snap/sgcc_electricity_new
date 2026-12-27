@@ -13,7 +13,7 @@ from sensor_updator import SensorUpdator
 from datetime import datetime,timedelta
 from const import *
 from data_fetcher import DataFetcher
-from sgcc_session import FetchStopped, session_dir
+from page_guard import FetchStopped
 
 def main():
     global RETRY_TIMES_LIMIT
@@ -76,14 +76,10 @@ def main():
     CACHE_REPUBLISH_INTERVAL = int(os.getenv("CACHE_REPUBLISH_INTERVAL", "60"))
     # Cache expiry or an HA error must never trigger repeated login attempts.
     schedule.every(CACHE_REPUBLISH_INTERVAL).minutes.do(updator.republish)
-    if fetcher.qr_mode:
-        schedule.every(2).seconds.do(check_scan_request, fetcher, session_dir() / "request")
 
     # 启动时先尝试从缓存恢复
     # 如果缓存恢复成功，则跳过本次启动时的实时抓取，避免频繁重启导致账号被封
-    if fetcher.qr_mode and (session_dir() / "request").exists():
-        check_scan_request(fetcher, session_dir() / "request")
-    elif not updator.republish():
+    if not updator.republish():
         logging.info("未找到有效缓存，正在从国家电网获取数据...")
         run_task(fetcher)
     else:
@@ -94,22 +90,10 @@ def main():
         time.sleep(1)
 
 
-def check_scan_request(fetcher, request):
-    refresh = request.with_name("fetch")
-    if request.exists():
-        request.unlink()
-        refresh.unlink(missing_ok=True)
-        run_task(fetcher, scan=True)
-    elif refresh.exists():
-        refresh.unlink()
-        run_task(fetcher)
-
-
-def run_task(data_fetcher: DataFetcher, scan=False):
-    attempts = 1 if data_fetcher.qr_mode else RETRY_TIMES_LIMIT
-    for retry_times in range(1, attempts + 1):
+def run_task(data_fetcher: DataFetcher):
+    for retry_times in range(1, RETRY_TIMES_LIMIT + 1):
         try:
-            data_fetcher.fetch(scan=scan)
+            data_fetcher.fetch()
             return
         except FetchStopped as exc:
             logging.warning("%s", exc)
@@ -119,7 +103,7 @@ def run_task(data_fetcher: DataFetcher, scan=False):
             logging.error(f"致命错误，程序退出: {e}")
             sys.exit(1)
         except Exception as e:
-            logging.error(f"状态刷新任务失败，原因是 [{e}]，还剩 {attempts - retry_times} 次重试机会。")
+            logging.error(f"状态刷新任务失败，原因是 [{e}]，还剩 {RETRY_TIMES_LIMIT - retry_times} 次重试机会。")
             continue
 
 def logger_init(level: str):

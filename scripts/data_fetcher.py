@@ -17,11 +17,16 @@ from typing import Optional, Tuple
 from const import *
 
 import numpy as np
-from captcha_playwright import solve_captcha_in_browser
+from captcha_playwright import (
+    solve_captcha_in_browser,
+    LOGIN_CAPTCHA_BYPASS_INIT_JS,
+    enable_login_captcha_bypass,
+    get_login_auth_events,
+    is_login_captcha_visible,
+)
 from captcha_text_sequence import solve_text_sequence_captcha
 import vue_state
-import sgcc_session
-from sgcc_session import FetchStopped
+from page_guard import FetchStopped, LoginRequired
 from accounts import RangeUnavailable, account_state, select_account, wait_for_usage
 
 # CloakBrowser: C++ 源码级隐身 Chromium，Playwright 的 drop-in 替代
@@ -53,7 +58,6 @@ class DataFetcher:
         self.LOGIN_EXPECTED_TIME = int(os.getenv("LOGIN_EXPECTED_TIME", 10))
         self.RETRY_WAIT_TIME_OFFSET_UNIT = int(os.getenv("RETRY_WAIT_TIME_OFFSET_UNIT", 10))
         self.IGNORE_USER_ID = {uid.strip() for uid in os.getenv("IGNORE_USER_ID", "").split(",")}
-        self.qr_mode = sgcc_session.qr_enabled()
         self._user_name_map = {}
         raw_names = os.getenv("USER_NAMES", "")
         if raw_names:
@@ -567,6 +571,7 @@ class DataFetcher:
     def _login(self, page, phone_code=False):
         # 设置 RK001 网络响应拦截器 — 在 API 层面捕获风控
         self._rk001_detected = False
+        self._login_attempted = False
 
         def _on_response(response):
             try:
@@ -575,7 +580,7 @@ class DataFetcher:
                 is_api = any(kw in url for kw in [
                     "/api/login", "/user/login", "/oauth/login",
                     "/login.action", "/doLogin", "/auth/login",
-                    "riskControl", "risk_control"
+                    "/c44/f06", "riskControl", "risk_control"
                 ])
                 if is_api:
                     try:
@@ -598,6 +603,8 @@ class DataFetcher:
                 pass
 
         page.on("response", _on_response)
+        # Hook 必须在页面脚本运行前注册，确保 JSON.stringify/parse 被包装
+        page.add_init_script(LOGIN_CAPTCHA_BYPASS_INIT_JS)
         try:
 
             # 打开登录页 — 让页面完整加载所有资源（背景图、验证码脚本、登录表单等）
@@ -731,95 +738,72 @@ class DataFetcher:
                 logging.info("已输入密码。\r")
                 # 输入完成后短暂停顿再点击登录
                 self._random_delay(1.0, 2.5)
+                event_start = len(get_login_auth_events(page))
+                self._login_attempted = True
                 self._click_button(page, '.el-button.el-button--primary')
-                self._random_delay(2.0, 4.0)
                 logging.info("已点击登录按钮。\r")
 
-                # 登录按钮点击后：先检查网络拦截，再检查页面内容
-                if self._rk001_detected:
-                    logging.error("[RK001] 网络拦截器检测到风控，立即中止，不尝试验证码。")
-                    return False
-                if self._is_rk001_blocked(page):
-                    logging.error("[RK001] 页面内容检测到风控码，立即中止。")
-                    return False
-
-                if page.url != LOGIN_URL:
-                    logging.info("无需验证码登录成功 (已被重定向)。\r")
+                state, detail = self._wait_for_login_outcome(
+                    page, timeout=20, expect_challenge=True, event_start=event_start)
+                if state == "success":
+                    logging.info("无需验证码登录成功。\r")
                     return True
-
-                # 再次确认网络层没有 RK001
-                if self._rk001_detected:
-                    logging.error("[RK001] 验证码前网络拦截器检测到风控，跳过验证码。")
+                if state == "rk001":
+                    logging.error("[RK001] 登录风控拦截，立即中止，不尝试验证码。")
+                    return False
+                if state == "error":
+                    logging.info(f"登录失败: [{detail}]\r")
+                    return False
+                if state != "challenge":
+                    logging.error("点击登录后未收到验证码挑战。")
                     return False
 
-                captcha_passed = solve_captcha_in_browser(page, max_retries=self.RETRY_TIMES_LIMIT)
+                # 新版点选验证码：第一发返回 RK1003 后，第二发只需带上
+                # complexSliderRet/complexSliderType，服务端不反查腾讯点选坐标。
+                event_start = len(get_login_auth_events(page))
+                logging.info("已收到验证码挑战，提交验证应答...")
+                enable_login_captcha_bypass(page)
+                self._click_button(page, '.el-button.el-button--primary')
+                logging.info("已提交验证应答。\r")
+
+                state, detail = self._wait_for_login_outcome(
+                    page, timeout=20, expect_challenge=False, event_start=event_start)
+                if state == "success":
+                    time.sleep(1.0)
+                    logging.info("通过点击验证码登录成功。\r")
+                    return True
+                if state == "rk001":
+                    logging.error("[RK001] 登录风控拦截，立即中止。")
+                    return False
+                if state == "error":
+                    logging.info(f"验证码通过但登录失败: [{detail}]\r")
+                    return False
+
+                # 服务端未接受简化应答时，回退到原有的浏览器验证码求解流程
+                logging.warning("简化验证应答未完成登录，尝试原验证码求解流程...")
+                captcha_passed = solve_captcha_in_browser(
+                    page, max_retries=min(self.RETRY_TIMES_LIMIT, 2))
                 if captcha_passed:
                     logging.info("验证码已通过，等待页面跳转...")
-                    # 等待更长时间让登录 API 完成
                     for wait_i in range(5):
                         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
                         if page.url != LOGIN_URL:
                             logging.info("通过点击验证码登录成功。\r")
                             return True
-                        # 每次等待时检查是否有错误提示
-                        try:
-                            diag = page.evaluate("""() => {
-                                var info = {errors: [], visible: []};
-                                // 收集所有可见的错误消息
-                                var errSels = ['.errmsg-tip', '.error-msg', '.el-message--error',
-                                    '.el-message__content', '.el-notification__content',
-                                    '[class*="error"]', '[class*="errmsg"]', '.msg-text'];
-                                for (var i = 0; i < errSels.length; i++) {
-                                    var els = document.querySelectorAll(errSels[i]);
-                                    for (var j = 0; j < els.length; j++) {
-                                        if (els[j].offsetParent !== null) {
-                                            var t = (els[j].textContent || '').trim();
-                                            if (t) info.errors.push(errSels[i] + ': ' + t);
-                                        }
-                                    }
-                                }
-                                // 检查登录按钮状态
-                                var btn = document.querySelector('.el-button.el-button--primary');
-                                if (btn) {
-                                    info.visible.push('login_btn: text="' + btn.textContent.trim() +
-                                        '" disabled=' + btn.disabled +
-                                        ' loading=' + btn.classList.contains('is-loading'));
-                                }
-                                // 检查 loading 遮罩
-                                var mask = document.querySelector('.el-loading-mask');
-                                if (mask && mask.style.display !== 'none') {
-                                    info.visible.push('loading_mask: visible');
-                                }
-                                return info;
-                            }""")
-                            if diag.get('errors'):
-                                logging.warning(f"页面错误信息: {diag['errors']}")
-                            if diag.get('visible'):
-                                logging.info(f"页面状态: {diag['visible']}")
-                        except Exception as e:
-                            logging.debug(f"诊断异常: {e}")
-                
-                    # 最终检查
-                    if page.url != LOGIN_URL:
-                        logging.info("通过点击验证码登录成功（延迟跳转）。\r")
-                        return True
-                    else:
                         error = self._get_error_message(page, "//div[@class='errmsg-tip']//span")
                         if error:
                             logging.info(f"验证码通过但登录失败: [{error}]\r")
-                        else:
-                            # 保存页面截图帮助诊断
-                            try:
-                                page.screenshot(path="/data/debug_after_captcha.png")
-                                logging.info("已保存诊断截图到 /data/debug_after_captcha.png")
-                            except Exception:
-                                pass
-                            logging.error("验证码已通过但仍停留在登录页面。")
+                            return False
+                    logging.error("验证码已通过但仍停留在登录页面。")
                 else:
                     logging.error("点击验证码识别在所有重试后均失败。")
+                return False
 
         finally:
-            page.remove_listener("response", _on_response)
+            try:
+                page.remove_listener("response", _on_response)
+            except Exception:
+                pass
 
     def _wait_for_document_ready(self, page, timeout: int = 30) -> None:
         page.wait_for_load_state("networkidle", timeout=timeout * 1000)
@@ -831,6 +815,77 @@ class DataFetcher:
             return el.inner_text() if el else None
         except Exception:
             return None
+
+    def _get_visible_login_error(self, page) -> str:
+        """Return visible login error text, or an empty string."""
+        try:
+            return page.evaluate("""() => {
+                const sels = ['.errmsg-tip', '.el-message--error .el-message__content',
+                              '.el-notification__content', '.el-form-item__error'];
+                for (const sel of sels) {
+                    for (const el of document.querySelectorAll(sel)) {
+                        const s = getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden') continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        const text = (el.innerText || el.textContent || '').trim();
+                        if (text) return text;
+                    }
+                }
+                return '';
+            }""") or ""
+        except Exception:
+            return ""
+
+    def _wait_for_login_outcome(self, page, timeout: int = 20,
+                                expect_challenge: bool = False,
+                                event_start: int = 0):
+        """Wait after clicking login and classify the server outcome.
+
+        Returns (state, detail) where state is one of:
+        success / challenge / error / rk001 / timeout.
+        """
+        deadline = time.time() + timeout
+        challenge_wait_started = None
+        while time.time() < deadline:
+            if page.url != LOGIN_URL:
+                return "success", ""
+            if self._is_rk001_blocked(page):
+                return "rk001", "RK001"
+
+            events = get_login_auth_events(page)[event_start:]
+            challenge_events = []
+            for ev in events:
+                code = str(ev.get("code") or "")
+                srv_code = str(ev.get("srvrtCode") or "")
+                msg = str(ev.get("message") or "")
+                if ev.get("type") == "token":
+                    return "success", ""
+                if code == "RK001" or "RK001" in msg:
+                    return "rk001", msg or "RK001"
+                if code in ("RK1003", "RK007", "RK008"):
+                    challenge_events.append(ev)
+                elif srv_code and srv_code not in ("0000", "0"):
+                    return "error", msg or f"业务错误 {srv_code}"
+
+            if expect_challenge:
+                if is_login_captcha_visible(page):
+                    return "challenge", ""
+                if challenge_events:
+                    if challenge_wait_started is None:
+                        challenge_wait_started = time.time()
+                    elif time.time() - challenge_wait_started >= 3.0:
+                        return "challenge", ""
+            elif challenge_events:
+                return "error", "服务端仍要求验证码"
+
+            error = self._get_visible_login_error(page)
+            if error:
+                if "RK001" in error:
+                    return "rk001", error
+                return "error", error
+            time.sleep(0.4)
+        return "timeout", ""
 
     def _is_rk001_blocked(self, page) -> bool:
         """Check page for RK001 risk control response.
@@ -903,39 +958,7 @@ class DataFetcher:
         delay = random.uniform(min_seconds, max_seconds)
         time.sleep(delay)
 
-    def fetch(self, scan=False):
-        if self.qr_mode:
-            # Keep the authenticated tab alive between scheduled jobs. Persist
-            # the browser profile on disk so cookies/IndexedDB/cache survive restarts.
-            try:
-                if scan or not getattr(self, "_page", None) or self._page.is_closed():
-                    self._close_browser()
-                    self._pw = sync_playwright().start()
-                    self._context = sgcc_session.launch_context(self._pw)
-                    self._owns_persistent_context = True
-                    self._browser = self._context.browser
-                    self._page = (sgcc_session.login(self._context) if scan
-                                  else sgcc_session.restore_session(self._context))
-                    if scan:
-                        # The redirected page has confirmed the login. Preserve it
-                        # even if the first balance query or another account fails.
-                        sgcc_session.save_session(self._page)
-                self._fetch_accounts()
-                sgcc_session.save_session(self._page)
-            except sgcc_session.VerificationRequired:
-                # Never reload a pending challenge or overwrite the saved session.
-                raise
-            except sgcc_session.LoginRequired:
-                self._close_browser()
-                raise
-            except Exception:
-                page = getattr(self, "_page", None)
-                browser = getattr(self, "_browser", None)
-                if not page or page.is_closed() or (browser is not None and not browser.is_connected()):
-                    self._close_browser()
-                raise
-            return
-
+    def fetch(self):
         try:
             self._browser, self._context, self._page = self._setup_browser()
             ErrorWatcher.instance().set_page(self._page)
@@ -944,6 +967,8 @@ class DataFetcher:
             if not self._login(self._page, phone_code=debug):
                 if self._is_rk001_blocked(self._page):
                     raise FetchStopped("RK001，停止本轮登录，不再重试")
+                if getattr(self, "_login_attempted", False):
+                    raise FetchStopped("登录未成功，停止本轮登录，不再连续重试")
                 raise Exception("login failed")
             self._fetch_accounts()
         finally:
@@ -951,22 +976,16 @@ class DataFetcher:
 
     def _close_browser(self):
         try:
-            if getattr(self, "_owns_persistent_context", False) and getattr(self, "_context", None):
-                self._context.close()
-            elif getattr(self, "_browser", None):
+            if getattr(self, "_browser", None):
                 self._browser.close()
         finally:
-            self._owns_persistent_context = False
             self._context = self._browser = self._page = None
             if getattr(self, "_pw", None):
                 self._pw.stop()
                 self._pw = None
 
     def _open_view(self, url):
-        if getattr(self, "qr_mode", False):
-            sgcc_session.open_view(self._page, url)
-        else:
-            self._page.goto(url, wait_until="domcontentloaded")
+        self._page.goto(url, wait_until="domcontentloaded")
 
     def _fetch_accounts(self):
         updator = SensorUpdator()
@@ -988,7 +1007,7 @@ class DataFetcher:
                 updator.update_one_userid(
                     user_id, balance, ldd, ldu, yc, yu, mc, mu,
                     tou_data=td, enhanced_balance=eb, bill_tou_data=bt)
-            except sgcc_session.LoginRequired:
+            except LoginRequired:
                 raise
             except Exception as exc:
                 failures += 1

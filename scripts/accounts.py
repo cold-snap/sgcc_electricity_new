@@ -4,7 +4,7 @@ import time
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 import vue_state
-from sgcc_session import FetchStopped, VISIBLE_PROMPT_FN, check_prompt
+from page_guard import FetchStopped, VISIBLE_PROMPT_FN, check_prompt
 
 
 # The option label can be a customer name. Element UI exposes the actual
