@@ -6,11 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 import main
 import page_guard
 from accounts import FetchStopped, RangeUnavailable, account_state, select_account, wait_for_usage
+from const import BALANCE_URL
 from data_fetcher import DataFetcher
 from sensor_updator import SensorUpdator
 from vue_state import capture_usage, has_month_range, normalize_usage, usage_owners
@@ -79,6 +81,18 @@ class AccountsTest(unittest.TestCase):
             "document.body.insertAdjacentHTML('beforeend', '<div class=\"el-dialog__wrapper\">安全验证</div>')")
         with self.assertRaises(page_guard.VerificationRequired):
             account_state(self.page)
+
+    def test_account_state_retries_after_navigation_error(self):
+        page = Mock()
+        handle = Mock()
+        handle.json_value.return_value = {"current": FIRST, "ids": [FIRST]}
+        page.wait_for_function.side_effect = [
+            PlaywrightError("Execution context was destroyed, most likely because of a navigation."),
+            handle,
+        ]
+        self.assertEqual(account_state(page), {"current": FIRST, "ids": [FIRST]})
+        self.assertEqual(page.wait_for_function.call_count, 2)
+        page.wait_for_timeout.assert_called_once_with(300)
 
     def test_select_by_value_not_order_or_label(self):
         self.assertEqual(account_state(self.page), {"current": FIRST, "ids": [SECOND, FIRST]})
@@ -246,6 +260,26 @@ class FetchTest(unittest.TestCase):
                                         SECOND: {"timestamp": "2020-01-01"}}))
             self.assertTrue(updater.republish())
             updater.update_one_userid.assert_called_once_with(FIRST, notify=False)
+
+    @patch("data_fetcher.account_state")
+    def test_open_view_retries_unready_account_state(self, state):
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher._page = Mock()
+        state.side_effect = [
+            FetchStopped("页面营业厅户号未就绪"),
+            {"current": FIRST, "ids": [FIRST]},
+        ]
+        result = fetcher._open_view(BALANCE_URL)
+        self.assertEqual(result, {"current": FIRST, "ids": [FIRST]})
+        self.assertEqual(fetcher._page.goto.call_count, 2)
+
+    def test_wait_after_login_waits_for_redirect(self):
+        fetcher = DataFetcher.__new__(DataFetcher)
+        page = Mock()
+        page.evaluate.side_effect = ["/osgweb/login", "/osgweb/my95598"]
+        self.assertTrue(fetcher._wait_after_login(page, timeout=2))
+        page.wait_for_timeout.assert_any_call(250)
+        page.wait_for_timeout.assert_any_call(1000)
 
     def test_login_listener_removed_once_on_early_return(self):
         fetcher = DataFetcher.__new__(DataFetcher)

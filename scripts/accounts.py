@@ -1,6 +1,8 @@
 """Read the account selector on 95598's balance and usage pages."""
+import logging
 import time
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 import vue_state
@@ -38,16 +40,56 @@ ACCOUNT_STATE = f"""(expected) => {{
 }}"""
 
 
-def account_state(page, expected=None, timeout=30000):
+def _page_diagnostic(page):
     try:
-        state = page.wait_for_function(ACCOUNT_STATE, arg=expected, timeout=timeout).json_value()
-        if state.get("prompt"):
+        info = page.evaluate("""() => {
+            const root = document.querySelector('.houseNum');
+            const select = root?.querySelector('.el-select');
+            const vm = select?.__vue__;
+            const text = (document.body?.innerText || '').replace(/\\s+/g, ' ')
+                .replace(/\\d{13}/g, m => m.slice(0, 4) + '*********');
+            return {
+                path: location.pathname,
+                ready: document.readyState,
+                houseNum: !!root,
+                select: !!select,
+                loading: !!vm?.loading,
+                options: (vm?.options || []).length,
+                text: text.slice(0, 180),
+            };
+        }""") or {}
+        return f"path={info.get('path')} ready={info.get('ready')} " \
+               f"houseNum={info.get('houseNum')} select={info.get('select')} " \
+               f"loading={info.get('loading')} options={info.get('options')} " \
+               f"text={info.get('text')!r}"
+    except Exception as exc:
+        return f"diagnostic unavailable: {type(exc).__name__}"
+
+
+def account_state(page, expected=None, timeout=30000):
+    deadline = time.monotonic() + timeout / 1000
+    while True:
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        try:
+            state = page.wait_for_function(
+                ACCOUNT_STATE, arg=expected, timeout=remaining_ms).json_value()
+            if state.get("prompt"):
+                check_prompt(page)
+                raise FetchStopped("国网登录状态发生变化，暂停抓取")
+            return state
+        except PlaywrightTimeout as exc:
             check_prompt(page)
-            raise FetchStopped("国网登录状态发生变化，暂停抓取")
-        return state
-    except PlaywrightTimeout as exc:
-        check_prompt(page)
-        raise FetchStopped("未能确认当前用电户号，已停止本轮抓取") from exc
+            logging.warning("未能确认当前用电户号: %s", _page_diagnostic(page))
+            raise FetchStopped("未能确认当前用电户号，已停止本轮抓取") from exc
+        except PlaywrightError as exc:
+            message = str(exc).lower()
+            if ("execution context was destroyed" not in message
+                    and "cannot find context" not in message):
+                raise
+            if time.monotonic() >= deadline:
+                logging.warning("页面导航中断未能确认用电户号: %s", _page_diagnostic(page))
+                raise FetchStopped("页面导航中断，未能确认当前用电户号") from exc
+            page.wait_for_timeout(300)
 
 
 def select_account(page, user_id):

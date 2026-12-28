@@ -746,6 +746,7 @@ class DataFetcher:
                 state, detail = self._wait_for_login_outcome(
                     page, timeout=20, expect_challenge=True, event_start=event_start)
                 if state == "success":
+                    self._wait_after_login(page)
                     logging.info("无需验证码登录成功。\r")
                     return True
                 if state == "rk001":
@@ -769,7 +770,7 @@ class DataFetcher:
                 state, detail = self._wait_for_login_outcome(
                     page, timeout=20, expect_challenge=False, event_start=event_start)
                 if state == "success":
-                    time.sleep(1.0)
+                    self._wait_after_login(page)
                     logging.info("通过点击验证码登录成功。\r")
                     return True
                 if state == "rk001":
@@ -788,6 +789,7 @@ class DataFetcher:
                     for wait_i in range(5):
                         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
                         if page.url != LOGIN_URL:
+                            self._wait_after_login(page)
                             logging.info("通过点击验证码登录成功。\r")
                             return True
                         error = self._get_error_message(page, "//div[@class='errmsg-tip']//span")
@@ -984,13 +986,62 @@ class DataFetcher:
                 self._pw.stop()
                 self._pw = None
 
-    def _open_view(self, url):
-        self._page.goto(url, wait_until="domcontentloaded")
+    def _wait_after_login(self, page, timeout=20):
+        """Wait for the login redirect to leave the login page."""
+        deadline = time.time() + timeout
+        left_login = False
+        while time.time() < deadline:
+            try:
+                if page.evaluate("() => location.pathname") != "/osgweb/login":
+                    left_login = True
+                    break
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(250)
+            except Exception:
+                time.sleep(0.25)
+        if not left_login:
+            logging.warning("登录响应成功但页面仍停留在登录页")
+            return False
+        try:
+            page.wait_for_timeout(1000)
+        except Exception:
+            time.sleep(1)
+        return True
+
+    def _open_view(self, url, expected=None):
+        last_exc = None
+        for attempt in range(1, 3):
+            try:
+                self._page.goto(url, wait_until="domcontentloaded")
+            except Exception as exc:
+                last_exc = exc
+                logging.warning("打开国网页面失败 (%s, 第 %d 次): %s", url, attempt, exc)
+                if attempt == 1:
+                    time.sleep(1)
+                    continue
+                raise FetchStopped(f"国网页面请求失败，已停止本轮抓取: {exc}") from exc
+            try:
+                return account_state(
+                    self._page, expected=expected,
+                    timeout=15000 if attempt == 1 else 30000)
+            except LoginRequired:
+                raise
+            except FetchStopped as exc:
+                last_exc = exc
+                if attempt == 1:
+                    logging.warning("页面户号状态未就绪，重新加载后重试: %s", exc)
+                    try:
+                        self._page.wait_for_timeout(1000)
+                    except Exception:
+                        pass
+        raise last_exc
 
     def _fetch_accounts(self):
         updator = SensorUpdator()
-        self._open_view(BALANCE_URL)
-        user_ids = account_state(self._page)["ids"]
+        state = self._open_view(BALANCE_URL)
+        user_ids = state["ids"]
         active = [uid for uid in user_ids if uid not in self.IGNORE_USER_ID]
         logging.info("获取到 %d 个户号，需更新 %d 个", len(user_ids), len(active))
         failures = 0
